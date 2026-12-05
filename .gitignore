@@ -1,0 +1,25 @@
+### Django template
+*.log
+*.pot
+*.pyc
+__pycache__/
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+media
+
+### IDEs and Editors
+.code
+.code/**
+.idea
+.idea/**
+.openidea
+.openidea/**
+
+### Virtualenvs
+env
+env/**
+venv
+venv/**
+.venv
+.venv/**
