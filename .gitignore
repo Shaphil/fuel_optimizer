@@ -26,3 +26,4 @@ venv/**
 
 ### dotenv
 .env
+!.env.example
