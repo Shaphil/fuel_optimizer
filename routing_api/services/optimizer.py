@@ -116,13 +116,19 @@ def snap_stations_to_route(
     cum_miles = _cumulative_distances(coords_list)
     total_dist = cum_miles[-1] if cum_miles else 0.0
     tree = KDTree(coords_list)
-    candidate_stations: List[Dict[str, Any]] = []
 
-    for station in station_list:
-        dist, index = tree.query([station["lat"], station["lon"]])
-        if dist < threshold:
+    station_points = np.array(
+        [[float(s["lat"]), float(s["lon"])] for s in station_list],
+        dtype=float,
+    )
+    dists, indices = tree.query(station_points)
+
+    candidate_stations: List[Dict[str, Any]] = []
+    for station, dist, index in zip(station_list, dists, indices):
+        if float(dist) < threshold:
+            idx = int(index)
             snapped = dict(station)
-            snapped["miles_along"] = cum_miles[index] if index < len(cum_miles) else total_dist
+            snapped["miles_along"] = cum_miles[idx] if idx < len(cum_miles) else total_dist
             snapped["kd_dist"] = float(dist)
             candidate_stations.append(snapped)
 
