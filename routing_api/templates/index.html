@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Fuel Route &amp; Station Pin Map</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      grid-template-columns: 360px 1fr;
+      height: 100vh;
+    }
+
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 10px 14px;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+
+    header label {
+      font-size: 12px;
+      color: #cbd5e1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    header input {
+      padding: 6px 8px;
+      border-radius: 4px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 13px;
+    }
+
+    header button {
+      padding: 6px 12px;
+      border-radius: 4px;
+      border: none;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    header button:hover {
+      background: #1d4ed8;
+    }
+
+    header button.secondary {
+      background: #334155;
+    }
+
+    header button.secondary:hover {
+      background: #475569;
+    }
+
+    #sidebar {
+      padding: 14px;
+      overflow-y: auto;
+      border-right: 1px solid #e2e8f0;
+      background: #f8fafc;
+    }
+
+    #mapWrap {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #dbeafe;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+
+    canvas:active {
+      cursor: grabbing;
+    }
+
+    #tooltip {
+      position: absolute;
+      display: none;
+      pointer-events: none;
+      background: rgba(15, 23, 42, 0.94);
+      color: #f8fafc;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      line-height: 1.45;
+      max-width: 260px;
+      z-index: 10;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    }
+
+    .status-banner {
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      margin-bottom: 12px;
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+
+    .status-banner.error {
+      background: #fee2e2;
+      color: #991b1b;
+    }
+
+    .summary-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 13px;
+      line-height: 1.55;
+      margin-bottom: 14px;
+    }
+
+    .stop-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-left: 4px solid #ea580c;
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      line-height: 1.45;
+      cursor: pointer;
+    }
+
+    .stop-card.active,
+    .stop-card:hover {
+      border-color: #94a3b8;
+      border-left-color: #c2410c;
+      background: #fff7ed;
+    }
+
+    .stop-title {
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 4px;
+    }
+  </style>
+</head>
+<body>
+<header>
+  <label>
+    API
+    <input id="apiUrlInput" type="text" value="/api/fuel-stops/" size="24"/>
+  </label>
+  <label>
+    Start
+    <input id="startInput" type="text" placeholder="Houston, TX" size="18"/>
+  </label>
+  <label>
+    End
+    <input id="endInput" type="text" placeholder="Chicago, IL" size="18"/>
+  </label>
+  <label>
+    Range (mi)
+    <input id="rangeInput" type="number" value="500" min="50" max="2000" style="width: 72px;"/>
+  </label>
+  <button id="loadBtn" type="button">Plot Route</button>
+  <button id="resetViewBtn" type="button" class="secondary">Reset Zoom</button>
+</header>
+
+<aside id="sidebar">
+  <div id="status" class="status-banner">Waiting for start and end parameters...</div>
+  <div id="summary" class="summary-card">
+    Pass <code>?start=...&amp;end=...</code> in the URL or enter locations above.
+  </div>
+  <div id="stopsList"></div>
+</aside>
+
+<main id="mapWrap">
+  <canvas id="routeCanvas"></canvas>
+  <div id="tooltip"></div>
+</main>
+
+<script>
+    const apiUrlInput = document.getElementById("apiUrlInput");
+    const startInput = document.getElementById("startInput");
+    const endInput = document.getElementById("endInput");
+    const rangeInput = document.getElementById("rangeInput");
+    const statusEl = document.getElementById("status");
+    const summaryEl = document.getElementById("summary");
+    const stopsListEl = document.getElementById("stopsList");
+    const mapWrap = document.getElementById("mapWrap");
+    const canvas = document.getElementById("routeCanvas");
+    const ctx = canvas.getContext("2d");
+    const tooltip = document.getElementById("tooltip");
+
+    let currentPayload = null;
+    let selectedStopIdx = -1;
+    let hoveredStopIdx = -1;
+    let usStatesGeoJson = null;
+
+    // View bounds in [lat, lon]
+    let viewBounds = {minLat: 24.0, maxLat: 50.0, minLon: -125.0, maxLon: -66.0};
+    let isDragging = false;
+    let dragStart = {x: 0, y: 0};
+    let renderedPins = [];
+
+    function setStatus(msg, isError = false) {
+        statusEl.textContent = msg;
+        statusEl.className = isError ? "status-banner error" : "status-banner";
+    }
+
+    function syncUrlParams(startVal, endVal, apiVal, rangeVal) {
+        const url = new URL(window.location.href);
+        if (startVal) url.searchParams.set("start", startVal);
+        if (endVal) url.searchParams.set("end", endVal);
+        if (rangeVal && Number(rangeVal) !== 500) {
+            url.searchParams.set("vehicle_range", rangeVal);
+        } else {
+            url.searchParams.delete("vehicle_range");
+        }
+        if (apiVal && apiVal !== "/api/fuel-stops/") {
+            url.searchParams.set("api", apiVal);
+        }
+        window.history.replaceState({}, "", url);
+    }
+
+    function resizeCanvas() {
+        const rect = mapWrap.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+        canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        drawMap();
+    }
+
+    function fitBoundsToPayload(data) {
+        const coords = (data && data.route && data.route.coordinates) || [];
+        const stops = (data && data.stops) || [];
+        const lats = [];
+        const lons = [];
+
+        coords.forEach(([lat, lon]) => {
+            if (typeof lat === "number" && typeof lon === "number") {
+                lats.push(lat);
+                lons.push(lon);
+            }
+        });
+        stops.forEach((s) => {
+            const lat = Number(s.lat);
+            const lon = Number(s.lon);
+            if (!Number.isNaN(lat) && !Number.isNaN(lon)) {
+                lats.push(lat);
+                lons.push(lon);
+            }
+        });
+
+        if (!lats.length || !lons.length) {
+            viewBounds = {minLat: 24.0, maxLat: 50.0, minLon: -125.0, maxLon: -66.0};
+            return;
+        }
+
+        const minLat = Math.min(...lats);
+        const maxLat = Math.max(...lats);
+        const minLon = Math.min(...lons);
+        const maxLon = Math.max(...lons);
+        const latPad = Math.max((maxLat - minLat) * 0.15, 1.5);
+        const lonPad = Math.max((maxLon - minLon) * 0.15, 1.5);
+
+        viewBounds = {
+            minLat: minLat - latPad,
+            maxLat: maxLat + latPad,
+            minLon: minLon - lonPad,
+            maxLon: maxLon + lonPad
+        };
+    }
+
+    function latLonToXY(lat, lon, width, height) {
+        const pad = 42;
+        const drawW = Math.max(1, width - pad * 2);
+        const drawH = Math.max(1, height - pad * 2);
+        const lonSpan = Math.max(viewBounds.maxLon - viewBounds.minLon, 0.01);
+        const latSpan = Math.max(viewBounds.maxLat - viewBounds.minLat, 0.01);
+
+        const x = pad + ((lon - viewBounds.minLon) / lonSpan) * drawW;
+        const y = pad + ((viewBounds.maxLat - lat) / latSpan) * drawH;
+        return {x, y};
+    }
+
+    async function loadUsStatesOutline() {
+        try {
+            const res = await fetch(
+                "https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/data/geojson/us-states.json"
+            );
+            if (!res.ok) return;
+            usStatesGeoJson = await res.json();
+            drawMap();
+        } catch (_) {
+            // Keep graticule-only fallback if offline or blocked
+        }
+    }
+
+    function drawUsStates(width, height) {
+        if (!usStatesGeoJson || !Array.isArray(usStatesGeoJson.features)) return;
+
+        ctx.save();
+        ctx.fillStyle = "#f8fafc";
+        ctx.strokeStyle = "#94a3b8";
+        ctx.lineWidth = 1.1;
+
+        for (const feature of usStatesGeoJson.features) {
+            const geom = feature.geometry;
+            if (!geom) continue;
+
+            const polys =
+                geom.type === "Polygon"
+                    ? [geom.coordinates]
+                    : geom.type === "MultiPolygon"
+                        ? geom.coordinates
+                        : [];
+
+            for (const rings of polys) {
+                ctx.beginPath();
+                for (const ring of rings) {
+                    ring.forEach(([lon, lat], i) => {
+                        const pt = latLonToXY(lat, lon, width, height);
+                        if (i === 0) ctx.moveTo(pt.x, pt.y);
+                        else ctx.lineTo(pt.x, pt.y);
+                    });
+                    ctx.closePath();
+                }
+                ctx.fill("evenodd");
+                ctx.stroke();
+            }
+        }
+
+        ctx.restore();
+    }
+
+    function drawMap() {
+        const rect = mapWrap.getBoundingClientRect();
+        const width = rect.width;
+        const height = rect.height;
+        renderedPins = [];
+
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = "#dbeafe";
+        ctx.fillRect(0, 0, width, height);
+
+        // Subtle lat/lon graticule grid
+        ctx.strokeStyle = "#cbd5e1";
+        ctx.lineWidth = 1;
+        ctx.font = "11px system-ui, sans-serif";
+        ctx.fillStyle = "#64748b";
+
+        const startLat = Math.floor(viewBounds.minLat);
+        const endLat = Math.ceil(viewBounds.maxLat);
+        const latStep = Math.max(1, Math.round((endLat - startLat) / 8));
+        for (let lat = startLat; lat <= endLat; lat += latStep) {
+            const {y} = latLonToXY(lat, viewBounds.minLon, width, height);
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(width, y);
+            ctx.stroke();
+            ctx.fillText(`${lat}°N`, 8, y - 3);
+        }
+
+        const startLon = Math.floor(viewBounds.minLon);
+        const endLon = Math.ceil(viewBounds.maxLon);
+        const lonStep = Math.max(1, Math.round((endLon - startLon) / 8));
+        for (let lon = startLon; lon <= endLon; lon += lonStep) {
+            const {x} = latLonToXY(viewBounds.maxLat, lon, width, height);
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, height);
+            ctx.stroke();
+            ctx.fillText(`${lon}°`, x + 4, height - 8);
+        }
+
+        // Draw US state polygons underneath route & fuel stops
+        drawUsStates(width, height);
+
+        if (!currentPayload) return;
+
+        const coords = (currentPayload.route && currentPayload.route.coordinates) || [];
+        const stops = currentPayload.stops || [];
+
+        // Draw driving route polyline
+        if (coords.length > 1) {
+            ctx.beginPath();
+            coords.forEach(([lat, lon], idx) => {
+                const pt = latLonToXY(lat, lon, width, height);
+                if (idx === 0) ctx.moveTo(pt.x, pt.y);
+                else ctx.lineTo(pt.x, pt.y);
+            });
+            ctx.strokeStyle = "#2563eb";
+            ctx.lineWidth = 4;
+            ctx.stroke();
+
+            // Start & End points
+            const startPt = latLonToXY(coords[0][0], coords[0][1], width, height);
+            ctx.beginPath();
+            ctx.arc(startPt.x, startPt.y, 7, 0, Math.PI * 2);
+            ctx.fillStyle = "#10b981";
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "#065f46";
+            ctx.stroke();
+
+            const endPt = latLonToXY(
+                coords[coords.length - 1][0],
+                coords[coords.length - 1][1],
+                width,
+                height
+            );
+            ctx.beginPath();
+            ctx.arc(endPt.x, endPt.y, 7, 0, Math.PI * 2);
+            ctx.fillStyle = "#ef4444";
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "#991b1b";
+            ctx.stroke();
+        }
+
+        // Draw highlighted fuel station pins
+        stops.forEach((stop, idx) => {
+            const lat = Number(stop.lat);
+            const lon = Number(stop.lon);
+            if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+
+            const pt = latLonToXY(lat, lon, width, height);
+            const isHighlighted = idx === selectedStopIdx || idx === hoveredStopIdx;
+            const radius = isHighlighted ? 10 : 7;
+
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+            ctx.fillStyle = isHighlighted ? "#facc15" : "#f97316";
+            ctx.fill();
+            ctx.lineWidth = isHighlighted ? 3 : 2;
+            ctx.strokeStyle = "#7c2d12";
+            ctx.stroke();
+
+            ctx.fillStyle = "#0f172a";
+            ctx.font = "bold 11px system-ui, sans-serif";
+            ctx.fillText(`#${idx + 1}`, pt.x + radius + 3, pt.y + 4);
+
+            renderedPins.push({idx, x: pt.x, y: pt.y, r: radius + 4, stop});
+        });
+    }
+
+    function formatStopPopup(stop, idx) {
+        const name = stop["Truckstop Name"] || stop.name || `Fuel Stop #${idx + 1}`;
+        const city = stop.City || stop.city || "";
+        const state = stop.State || stop.state || "";
+        const price = stop["Retail Price"] ?? stop.price_per_gallon ?? "N/A";
+        const milesAlong = stop.miles_along ?? "N/A";
+        const segMiles = stop.segment_miles ?? "N/A";
+        const gallons = stop.gallons_estimated ?? "N/A";
+        const cost = stop.cost_estimated ?? "N/A";
+
+        return (
+            `<strong>Stop #${idx + 1}: ${name}</strong><br/>` +
+            `${city}${city && state ? ", " : ""}${state}<br/>` +
+            `Mile: ${milesAlong} (Leg: ${segMiles} mi)<br/>` +
+            `Fuel: ${gallons} gal @ $${price}/gal<br/>` +
+            `Est. Cost: <strong>$${cost}</strong>`
+        );
+    }
+
+    function renderSidebar(data) {
+        const stops = data.stops || [];
+        const summary = data.summary || {};
+        const routeInfo = data.route || {};
+        stopsListEl.innerHTML = "";
+
+        summaryEl.innerHTML = `
+        <div><b>Total Distance:</b> ${routeInfo.distance_miles ?? "N/A"} mi</div>
+        <div><b>Est. Driving Time:</b> ${
+            routeInfo.duration_seconds != null
+                ? (Number(routeInfo.duration_seconds) / 3600).toFixed(1) + " hrs"
+                : "N/A"
+        }</div>
+        <div><b>Route Source:</b> ${routeInfo.source ?? "N/A"}</div>
+        <div><b>Fuel Stops:</b> ${summary.stops_count ?? stops.length}</div>
+        <div><b>Total Gallons:</b> ${summary.total_gallons_estimated ?? "N/A"}</div>
+        <div><b>Total Fuel Cost:</b> <b>$${summary.total_fuel_cost_estimated ?? "N/A"}</b></div>
+      `;
+
+        stops.forEach((stop, idx) => {
+            const card = document.createElement("div");
+            card.className = "stop-card" + (idx === selectedStopIdx ? " active" : "");
+            card.innerHTML = formatStopPopup(stop, idx);
+            card.addEventListener("click", () => {
+                selectedStopIdx = idx;
+                renderSidebar(data);
+                drawMap();
+            });
+            stopsListEl.appendChild(card);
+        });
+    }
+
+    async function fetchAndPlot() {
+        const startVal = startInput.value.trim();
+        const endVal = endInput.value.trim();
+        const apiVal = apiUrlInput.value.trim();
+        const rangeVal = Number(rangeInput.value) || 500;
+
+        if (!startVal || !endVal) {
+            setStatus("Please provide both start and end locations.", true);
+            return;
+        }
+
+        syncUrlParams(startVal, endVal, apiVal, rangeVal);
+        setStatus(`Fetching route from ${startVal} to ${endVal}...`);
+
+        try {
+            const res = await fetch(apiVal, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({
+                    start: startVal,
+                    end: endVal,
+                    vehicle_range: rangeVal
+                })
+            });
+
+            const payload = await res.json();
+            if (!res.ok) {
+                throw new Error(payload.detail || `HTTP ${res.status}`);
+            }
+
+            currentPayload = payload;
+            selectedStopIdx = -1;
+            fitBoundsToPayload(payload);
+            renderSidebar(payload);
+            drawMap();
+            setStatus(`Plotted ${startVal} → ${endVal} (${(payload.stops || []).length} stops).`);
+        } catch (err) {
+            setStatus(`Failed to load route: ${err.message}`, true);
+        }
+    }
+
+    // Pan & Zoom on canvas
+    canvas.addEventListener("mousedown", (e) => {
+        isDragging = true;
+        dragStart = {x: e.clientX, y: e.clientY};
+    });
+
+    window.addEventListener("mouseup", () => {
+        isDragging = false;
+    });
+
+    canvas.addEventListener("mousemove", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+
+        if (isDragging) {
+            const dx = e.clientX - dragStart.x;
+            const dy = e.clientY - dragStart.y;
+            dragStart = {x: e.clientX, y: e.clientY};
+
+            const lonSpan = viewBounds.maxLon - viewBounds.minLon;
+            const latSpan = viewBounds.maxLat - viewBounds.minLat;
+            const dLon = -(dx / Math.max(rect.width, 1)) * lonSpan;
+            const dLat = (dy / Math.max(rect.height, 1)) * latSpan;
+
+            viewBounds.minLon += dLon;
+            viewBounds.maxLon += dLon;
+            viewBounds.minLat += dLat;
+            viewBounds.maxLat += dLat;
+            drawMap();
+            return;
+        }
+
+        const hit = renderedPins.find(
+            (p) => Math.hypot(p.x - mx, p.y - my) <= p.r
+        );
+        hoveredStopIdx = hit ? hit.idx : -1;
+        if (hit) {
+            tooltip.style.display = "block";
+            tooltip.style.left = `${mx + 14}px`;
+            tooltip.style.top = `${my + 14}px`;
+            tooltip.innerHTML = formatStopPopup(hit.stop, hit.idx);
+            drawMap();
+        } else {
+            tooltip.style.display = "none";
+        }
+    });
+
+    canvas.addEventListener("click", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const hit = renderedPins.find(
+            (p) => Math.hypot(p.x - mx, p.y - my) <= p.r
+        );
+        if (hit && currentPayload) {
+            selectedStopIdx = hit.idx;
+            renderSidebar(currentPayload);
+            drawMap();
+        }
+    });
+
+    canvas.addEventListener(
+        "wheel",
+        (e) => {
+            e.preventDefault();
+            const factor = e.deltaY < 0 ? 0.85 : 1.18;
+            const centerLat = (viewBounds.minLat + viewBounds.maxLat) / 2;
+            const centerLon = (viewBounds.minLon + viewBounds.maxLon) / 2;
+            const halfLat = ((viewBounds.maxLat - viewBounds.minLat) / 2) * factor;
+            const halfLon = ((viewBounds.maxLon - viewBounds.minLon) / 2) * factor;
+
+            viewBounds = {
+                minLat: centerLat - halfLat,
+                maxLat: centerLat + halfLat,
+                minLon: centerLon - halfLon,
+                maxLon: centerLon + halfLon
+            };
+            drawMap();
+        },
+        {passive: false}
+    );
+
+    document.getElementById("loadBtn").addEventListener("click", fetchAndPlot);
+    document.getElementById("resetViewBtn").addEventListener("click", () => {
+        fitBoundsToPayload(currentPayload);
+        drawMap();
+    });
+    [startInput, endInput].forEach((input) => {
+        input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") fetchAndPlot();
+        });
+    });
+    window.addEventListener("resize", resizeCanvas);
+
+    const params = new URLSearchParams(window.location.search);
+    const paramStart = params.get("start");
+    const paramEnd = params.get("end");
+    const paramRange = params.get("vehicle_range");
+    const paramApi = params.get("api");
+
+    if (paramApi) apiUrlInput.value = paramApi;
+    if (paramRange) rangeInput.value = paramRange;
+    if (paramStart) startInput.value = paramStart;
+    if (paramEnd) endInput.value = paramEnd;
+
+    resizeCanvas();
+    loadUsStatesOutline();
+
+    if (paramStart && paramEnd) {
+        fetchAndPlot();
+    }
+</script>
+</body>
+</html>
