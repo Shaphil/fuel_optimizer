@@ -28,8 +28,8 @@ def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float
     dphi = math.radians(lat2 - lat1)
     dlambda = math.radians(lon2 - lon1)
     a = (
-        math.sin(dphi / 2.0) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+            math.sin(dphi / 2.0) ** 2
+            + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
     )
     return 2.0 * EARTH_RADIUS_MILES * math.asin(min(1.0, math.sqrt(a)))
 
@@ -81,33 +81,48 @@ def load_stations(csv_path: Path = DEFAULT_STATIONS_CSV) -> List[Dict[str, Any]]
             (clean["Retail Price"] > 0)
             & (clean["lat"].between(-90.0, 90.0))
             & (clean["lon"].between(-180.0, 180.0))
-        ]
+            ]
 
         records = clean.to_dict(orient="records")
         _STATIONS_CACHE[cache_key] = records
         return records
 
 
+def _cumulative_distances(route_coords: Sequence[Tuple[float, float]]) -> List[float]:
+    """Compute cumulative distance in miles at each coordinate along `route_coords`."""
+    if not route_coords:
+        return []
+
+    cum = [0.0]
+    for idx in range(1, len(route_coords)):
+        lat1, lon1 = route_coords[idx - 1]
+        lat2, lon2 = route_coords[idx]
+        cum.append(cum[-1] + haversine_miles(lat1, lon1, lat2, lon2))
+
+    return cum
+
+
 def snap_stations_to_route(
-    route_coords: Sequence[Tuple[float, float]],
-    stations: Optional[Sequence[Dict[str, Any]]] = None,
-    threshold: float = 0.15,
+        route_coords: Sequence[Tuple[float, float]],
+        stations: Optional[Sequence[Dict[str, Any]]] = None,
+        threshold: float = 0.15,
 ) -> List[Dict[str, Any]]:
     """Snap stations within `threshold` coordinate degrees of `route_coords`."""
     station_list = list(stations) if stations is not None else load_stations()
     if not route_coords or not station_list:
         return []
 
-    tree = KDTree(route_coords)
-    total_dist = get_total_distance(route_coords)
-    n_coords = len(route_coords)
+    coords_list = list(route_coords)
+    cum_miles = _cumulative_distances(coords_list)
+    total_dist = cum_miles[-1] if cum_miles else 0.0
+    tree = KDTree(coords_list)
     candidate_stations: List[Dict[str, Any]] = []
 
     for station in station_list:
         dist, index = tree.query([station["lat"], station["lon"]])
         if dist < threshold:
             snapped = dict(station)
-            snapped["miles_along"] = (index / n_coords) * total_dist
+            snapped["miles_along"] = cum_miles[index] if index < len(cum_miles) else total_dist
             snapped["kd_dist"] = float(dist)
             candidate_stations.append(snapped)
 
@@ -115,18 +130,18 @@ def snap_stations_to_route(
 
 
 class FuelOptimizer:
-    """Greedy fuel-stop selector along a route within a fixed vehicle range."""
+    """Fuel-stop selector along a route within a fixed vehicle range and MPG."""
 
     def __init__(
-        self,
-        route_coords: Sequence[Tuple[float, float]],
-        candidate_stations: Sequence[Dict[str, Any]],
-        vehicle_range: float = DEFAULT_VEHICLE_RANGE_MILES,
-        total_miles: Optional[float] = None,
-        mpg: float = DEFAULT_MPG,
+            self,
+            route_coords: Sequence[Tuple[float, float]],
+            candidate_stations: Sequence[Dict[str, Any]],
+            vehicle_range: float = DEFAULT_VEHICLE_RANGE_MILES,
+            total_miles: Optional[float] = None,
+            mpg: float = DEFAULT_MPG,
     ) -> None:
         self.route = list(route_coords)
-        self.stations = sorted(candidate_stations, key=lambda x: x["miles_along"])
+        self.stations = sorted(candidate_stations, key=lambda x: float(x["miles_along"]))
         self.range = float(vehicle_range)
         self.mpg = float(mpg)
         self.total_miles = (
@@ -151,8 +166,22 @@ class FuelOptimizer:
     def serialize_stops(self, stops: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return [self._to_json_safe(stop) for stop in stops]
 
+    def _can_progress_from(self, station_miles: float) -> bool:
+        """Check whether a stop at `station_miles` can reach the destination or another station."""
+        if station_miles + self.range >= self.total_miles:
+            return True
+        return any(
+            station_miles < float(s["miles_along"]) <= station_miles + self.range
+            for s in self.stations
+        )
+
     def find_optimal_stops(self) -> List[Dict[str, Any]]:
         """Return ordered fuel stops needed to complete the route."""
+        if self.range <= 0:
+            raise ValueError("Vehicle range must be greater than 0.")
+        if self.mpg <= 0:
+            raise ValueError("MPG must be greater than 0.")
+
         stops: List[Dict[str, Any]] = []
         curr_dist = 0.0
         max_steps = len(self.stations) + 2
@@ -163,21 +192,34 @@ class FuelOptimizer:
             reachable = [
                 s
                 for s in self.stations
-                if curr_dist < s["miles_along"] <= curr_dist + self.range
+                if curr_dist < float(s["miles_along"]) <= curr_dist + self.range
             ]
             if not reachable:
                 raise ValueError(f"Fuel Desert at {curr_dist:.2f} miles")
 
-            best_stop = dict(min(reachable, key=lambda x: x["Retail Price"]))
-            segment_miles = max(0.0, float(best_stop["miles_along"]) - curr_dist)
+            viable = [
+                s for s in reachable if self._can_progress_from(float(s["miles_along"]))
+            ]
+            if viable:
+                chosen = min(viable, key=lambda x: float(x["Retail Price"]))
+            else:
+                chosen = max(reachable, key=lambda x: float(x["miles_along"]))
+
+            best_stop = dict(chosen)
+            stop_miles = float(best_stop["miles_along"])
+            if stop_miles <= curr_dist:
+                break
+
+            segment_miles = max(0.0, stop_miles - curr_dist)
             gallons = segment_miles / self.mpg
             cost = gallons * float(best_stop["Retail Price"])
 
+            best_stop["miles_along"] = round(stop_miles, 2)
             best_stop["segment_miles"] = round(segment_miles, 2)
             best_stop["gallons_estimated"] = round(gallons, 3)
             best_stop["cost_estimated"] = round(cost, 2)
 
             stops.append(best_stop)
-            curr_dist = float(best_stop["miles_along"])
+            curr_dist = stop_miles
 
         return self.serialize_stops(stops)
