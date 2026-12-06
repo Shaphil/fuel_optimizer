@@ -47,3 +47,11 @@ class FuelRouteRequestSerializer(serializers.Serializer):
     threshold = serializers.FloatField(
         required=False, default=0.15, min_value=0.001, max_value=5.0
     )
+
+
+class FuelRouteResponseSerializer(serializers.Serializer):
+    origin = serializers.DictField()
+    destination = serializers.DictField()
+    route = serializers.DictField()
+    summary = serializers.DictField()
+    stops = serializers.ListField(child=serializers.DictField())
