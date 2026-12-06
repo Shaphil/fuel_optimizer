@@ -2,7 +2,10 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .serializers import FuelRouteRequestSerializer
+from .serializers import (
+    FuelRouteRequestSerializer,
+    FuelRouteResponseSerializer,
+)
 from .services.optimizer import FuelOptimizer, snap_stations_to_route
 from .services.routing import get_route
 
@@ -48,32 +51,53 @@ class FuelRouteOptimizeView(APIView):
             sum(float(stop.get("gallons_estimated", 0.0)) for stop in stops), 3
         )
 
-        return Response(
-            {
-                "origin": {
-                    "input": start,
-                    "lat": route.origin_coord[0],
-                    "lon": route.origin_coord[1],
-                },
-                "destination": {
-                    "input": end,
-                    "lat": route.destination_coord[0],
-                    "lon": route.destination_coord[1],
-                },
-                "route": {
-                    "distance_miles": round(route.distance_miles, 2),
-                    "duration_seconds": round(route.duration_seconds, 1),
-                    "source": route.source,
-                    "coordinates": route.coords,
-                },
-                "summary": {
-                    "vehicle_range_miles": vehicle_range,
-                    "candidate_stations_count": len(candidates),
-                    "stops_count": len(stops),
-                    "total_gallons_estimated": total_gallons_estimated,
-                    "total_fuel_cost_estimated": total_fuel_cost,
-                },
-                "stops": stops,
+        route_geojson = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [
+                            [float(lon), float(lat)] for lat, lon in route.coords
+                        ],
+                    },
+                    "properties": {
+                        "source": route.source,
+                        "distance_miles": round(route.distance_miles, 2),
+                        "duration_seconds": round(route.duration_seconds, 1),
+                    },
+                }
+            ],
+        }
+
+        payload = {
+            "origin": {
+                "input": start,
+                "lat": route.origin_coord[0],
+                "lon": route.origin_coord[1],
             },
-            status=status.HTTP_200_OK,
-        )
+            "destination": {
+                "input": end,
+                "lat": route.destination_coord[0],
+                "lon": route.destination_coord[1],
+            },
+            "route": {
+                "distance_miles": round(route.distance_miles, 2),
+                "duration_seconds": round(route.duration_seconds, 1),
+                "source": route.source,
+                "coordinates": route.coords,
+                "geojson": route_geojson,
+            },
+            "summary": {
+                "vehicle_range_miles": vehicle_range,
+                "candidate_stations_count": len(candidates),
+                "stops_count": len(stops),
+                "total_gallons_estimated": total_gallons_estimated,
+                "total_fuel_cost_estimated": total_fuel_cost,
+            },
+            "stops": stops,
+        }
+
+        response_serializer = FuelRouteResponseSerializer(payload)
+        return Response(response_serializer.data, status=status.HTTP_200_OK)
