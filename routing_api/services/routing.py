@@ -136,10 +136,10 @@ def resolve_location(location: LocationInput) -> Coord:
         query if "usa" in cache_key or "united states" in cache_key else f"{query}, USA"
     )
     try:
-        raw_res = _GEOCODER.geocode(search_query, exactly_one=False, limit=3)
+        raw_res = _GEOCODER.geocode(search_query, exactly_one=False)
         match = _pick_geocode_match(raw_res, query)
         if match is None and search_query != query:
-            raw_res = _GEOCODER.geocode(query, exactly_one=False, limit=3)
+            raw_res = _GEOCODER.geocode(query, exactly_one=False)
             match = _pick_geocode_match(raw_res, query)
     except ValueError:
         raise
