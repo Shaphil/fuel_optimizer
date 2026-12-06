@@ -4,19 +4,22 @@ Fuel stop optimization using KDTree corridor snapping and greedy stop selection.
 """
 
 import math
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-import numpy as np
 
+import numpy as np
 import pandas as pd
 from scipy.spatial import KDTree
 
-DEFAULT_STATIONS_CSV = Path("routing_api/data/stations_deduped.csv")
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
+DEFAULT_STATIONS_CSV = BASE_DIR / "routing_api" / "data" / "stations_deduped.csv"
 EARTH_RADIUS_MILES: float = 3958.7613
 DEFAULT_VEHICLE_RANGE_MILES: float = 500.0
 DEFAULT_MPG: float = 10.0
 
 _STATIONS_CACHE: Dict[str, List[Dict[str, Any]]] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -45,30 +48,44 @@ def get_total_distance(route_coords: Sequence[Tuple[float, float]]) -> float:
 
 
 def load_stations(csv_path: Path = DEFAULT_STATIONS_CSV) -> List[Dict[str, Any]]:
-    """Load deduplicated station records from CSV and cache them in memory."""
-    cache_key = str(csv_path.resolve())
-    if cache_key in _STATIONS_CACHE:
-        return _STATIONS_CACHE[cache_key]
+    """Load deduplicated station records from CSV once per process and cache in memory."""
+    resolved_path = Path(csv_path).resolve()
+    cache_key = str(resolved_path)
 
-    if not csv_path.exists():
-        raise FileNotFoundError(f"Stations CSV not found at: {csv_path}")
+    cached = _STATIONS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
-    df = pd.read_csv(csv_path)
-    df["OPIS Truckstop ID"] = df["OPIS Truckstop ID"].astype(str).str.strip()
-    df["Truckstop Name"] = df["Truckstop Name"].astype(str).str.strip()
-    df["Address"] = df["Address"].astype(str).str.strip()
-    df["City"] = df["City"].astype(str).str.strip()
-    df["State"] = df["State"].astype(str).str.strip()
-    df["Retail Price"] = pd.to_numeric(df["Retail Price"], errors="coerce")
-    df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
-    df["lon"] = pd.to_numeric(df["lon"], errors="coerce")
+    with _CACHE_LOCK:
+        cached = _STATIONS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
-    clean = df.dropna(subset=["OPIS Truckstop ID", "lat", "lon", "Retail Price"]).copy()
-    clean = clean[clean["Retail Price"] > 0]
+        if not resolved_path.exists():
+            raise FileNotFoundError(f"Stations CSV not found at: {resolved_path}")
 
-    records = clean.to_dict(orient="records")
-    _STATIONS_CACHE[cache_key] = records
-    return records
+        df = pd.read_csv(resolved_path)
+        df["OPIS Truckstop ID"] = df["OPIS Truckstop ID"].astype(str).str.strip()
+        df["Truckstop Name"] = df["Truckstop Name"].astype(str).str.strip()
+        df["Address"] = df["Address"].astype(str).str.strip()
+        df["City"] = df["City"].astype(str).str.strip()
+        df["State"] = df["State"].astype(str).str.strip()
+        df["Retail Price"] = pd.to_numeric(df["Retail Price"], errors="coerce")
+        df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
+        df["lon"] = pd.to_numeric(df["lon"], errors="coerce")
+
+        clean = df.dropna(
+            subset=["OPIS Truckstop ID", "lat", "lon", "Retail Price"]
+        ).copy()
+        clean = clean[
+            (clean["Retail Price"] > 0)
+            & (clean["lat"].between(-90.0, 90.0))
+            & (clean["lon"].between(-180.0, 180.0))
+        ]
+
+        records = clean.to_dict(orient="records")
+        _STATIONS_CACHE[cache_key] = records
+        return records
 
 
 def snap_stations_to_route(
